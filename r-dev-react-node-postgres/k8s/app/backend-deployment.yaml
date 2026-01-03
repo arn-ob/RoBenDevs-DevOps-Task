@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-deployment
+  namespace: dev
+  labels:
+    app: backend
+    environment: dev
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: backend
+      environment: dev
+  template:
+    metadata:
+      labels:
+        app: backend
+        environment: dev
+    spec:
+      containers:
+      - name: backend
+        image: arnobdev/r-dev-react-node-postgres-backend:1-2
+        # In production, use a proper image registry
+        # image: your-registry/backend:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 5000
+          name: http
+        env:
+        - name: NODE_ENV
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: NODE_ENV
+        - name: PORT
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: PORT
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: DATABASE_URL
+        - name: PG_CONNECTION
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: PG_CONNECTION
+        - name: CORS_ORIGIN
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: CORS_ORIGIN
+        - name: RATE_LIMIT_MAX
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: RATE_LIMIT_MAX
+        - name: PG_POOL_MAX
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: PG_POOL_MAX
+        - name: PG_IDLE_TIMEOUT
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: PG_IDLE_TIMEOUT
+        - name: PG_CONN_TIMEOUT
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets
+              key: PG_CONN_TIMEOUT
+        - name: LOG_FORMAT
+          valueFrom:
+            configMapKeyRef:
+              name: app-config
+              key: LOG_FORMAT
+        - name: TRUST_PROXY
+          valueFrom:
+            configMapKeyRef:
+              name: app-config
+              key: TRUST_PROXY
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /api/health
+            port: 5000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: 5000
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+      restartPolicy: Always
+

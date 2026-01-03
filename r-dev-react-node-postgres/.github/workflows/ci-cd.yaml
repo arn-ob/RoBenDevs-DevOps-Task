@@ -1,0 +1,230 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - master
+      - 'pre-release/**'
+      - 'release/**'
+
+jobs:
+  determine-namespace:
+    runs-on: ubuntu-latest
+    outputs:
+      namespace: ${{ steps.set-namespace.outputs.namespace }}
+      environment: ${{ steps.set-namespace.outputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Determine namespace based on branch
+        id: set-namespace
+        run: |
+          BRANCH_NAME=${GITHUB_REF#refs/heads/}
+          
+          if [ "$BRANCH_NAME" = "master" ]; then
+            echo "namespace=dev" >> $GITHUB_OUTPUT
+            echo "environment=dev" >> $GITHUB_OUTPUT
+            echo "Deploying to namespace: dev"
+          elif [[ "$BRANCH_NAME" =~ ^pre-release/ ]]; then
+            echo "namespace=preprod" >> $GITHUB_OUTPUT
+            echo "environment=preprod" >> $GITHUB_OUTPUT
+            echo "Deploying to namespace: preprod"
+          elif [[ "$BRANCH_NAME" =~ ^release/ ]]; then
+            echo "namespace=release" >> $GITHUB_OUTPUT
+            echo "environment=release" >> $GITHUB_OUTPUT
+            echo "Deploying to namespace: release"
+          else
+            echo "Unknown branch pattern: $BRANCH_NAME"
+            exit 1
+          fi
+
+  build-images:
+    runs-on: ubuntu-latest
+    outputs:
+      backend-image: ${{ steps.image-tags.outputs.backend-image-short }}
+      frontend-image: ${{ steps.image-tags.outputs.frontend-image-short }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      
+      - name: Generate image tags
+        id: image-tags
+        run: |
+          BRANCH_NAME=${GITHUB_REF#refs/heads/}
+          SHORT_SHA=$(echo ${{ github.sha }} | cut -c1-7)
+          
+          # Generate image tags
+          BACKEND_IMAGE="arnobdev/r-dev-react-node-postgres-backend"
+          FRONTEND_IMAGE="arnobdev/r-dev-react-node-postgres-frontend"
+          
+          # Use commit SHA for image tags
+          BACKEND_TAG="${BACKEND_IMAGE}:${SHORT_SHA}"
+          FRONTEND_TAG="${FRONTEND_IMAGE}:${SHORT_SHA}"
+          
+          # Also tag with 'latest' for the branch
+          BACKEND_TAG_LATEST="${BACKEND_IMAGE}:latest"
+          FRONTEND_TAG_LATEST="${FRONTEND_IMAGE}:latest"
+          
+          echo "backend-image-short=${BACKEND_TAG}" >> $GITHUB_OUTPUT
+          echo "frontend-image-short=${FRONTEND_TAG}" >> $GITHUB_OUTPUT
+          echo "backend-image-latest=${BACKEND_TAG_LATEST}" >> $GITHUB_OUTPUT
+          echo "frontend-image-latest=${FRONTEND_TAG_LATEST}" >> $GITHUB_OUTPUT
+          
+          echo "Backend image: ${BACKEND_TAG}"
+          echo "Frontend image: ${FRONTEND_TAG}"
+      
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./r-dev-react-node-postgres/backend
+          file: ./r-dev-react-node-postgres/backend/Dockerfile.backend
+          push: true
+          tags: |
+            ${{ steps.image-tags.outputs.backend-image-short }}
+            ${{ steps.image-tags.outputs.backend-image-latest }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./r-dev-react-node-postgres/frontend
+          file: ./r-dev-react-node-postgres/frontend/Dockerfile.frontend
+          push: true
+          tags: |
+            ${{ steps.image-tags.outputs.frontend-image-short }}
+            ${{ steps.image-tags.outputs.frontend-image-latest }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: [determine-namespace, build-images]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.determine-namespace.outputs.environment }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'latest'
+      
+      - name: Configure kubectl
+        run: |
+          # Configure kubectl with your Kubernetes cluster
+          # This example uses a kubeconfig file from secrets
+          # You may need to adjust this based on your cluster setup
+          echo "${{ secrets.KUBECONFIG }}" | base64 -d > kubeconfig.yaml
+          export KUBECONFIG=./kubeconfig.yaml
+          kubectl version --client
+      
+      - name: Create namespace if not exists
+        run: |
+          export KUBECONFIG=./kubeconfig.yaml
+          NAMESPACE="${{ needs.determine-namespace.outputs.namespace }}"
+          if ! kubectl get namespace "$NAMESPACE" 2>/dev/null; then
+            kubectl create namespace "$NAMESPACE"
+          fi
+      
+      - name: Update namespace and images in manifests
+        run: |
+          NAMESPACE="${{ needs.determine-namespace.outputs.namespace }}"
+          ENV="${{ needs.determine-namespace.outputs.environment }}"
+          BACKEND_IMAGE="${{ needs.build-images.outputs.backend-image }}"
+          FRONTEND_IMAGE="${{ needs.build-images.outputs.frontend-image }}"
+          
+          # Update namespace in all YAML files
+          find r-dev-react-node-postgres/k8s -name "*.yaml" -type f -exec sed -i "s/namespace: dev/namespace: $NAMESPACE/g" {} \;
+          find r-dev-react-node-postgres/k8s -name "*.yaml" -type f -exec sed -i "s/namespace: preprod/namespace: $NAMESPACE/g" {} \;
+          find r-dev-react-node-postgres/k8s -name "*.yaml" -type f -exec sed -i "s/namespace: release/namespace: $NAMESPACE/g" {} \;
+          
+          # Update environment labels
+          find r-dev-react-node-postgres/k8s -name "*.yaml" -type f -exec sed -i "s/environment: dev/environment: $ENV/g" {} \;
+          find r-dev-react-node-postgres/k8s -name "*.yaml" -type f -exec sed -i "s/environment: preprod/environment: $ENV/g" {} \;
+          find r-dev-react-node-postgres/k8s -name "*.yaml" -type f -exec sed -i "s/environment: release/environment: $ENV/g" {} \;
+          
+          # Update backend image in deployment files
+          # Update backend-deployment.yaml
+          sed -i "s|image: arnobdev/r-dev-react-node-postgres-backend.*|image: ${BACKEND_IMAGE}|g" r-dev-react-node-postgres/k8s/app/backend-deployment.yaml
+          
+          # Update frontend image in deployment files
+          sed -i "s|image: arnobdev/r-dev-react-node-postgres-frontend.*|image: ${FRONTEND_IMAGE}|g" r-dev-react-node-postgres/k8s/app/frontend-deployment.yaml
+          
+          # Update bullmq-worker deployment (uses backend image)
+          sed -i "s|image: arnobdev/r-dev-react-node-postgres-backend.*|image: ${BACKEND_IMAGE}|g" r-dev-react-node-postgres/k8s/redis-quereu-search/bullmq-worker-deployment.yaml
+          
+          # Update namespace.yaml metadata.name
+          sed -i "s/name: dev/name: $NAMESPACE/g" r-dev-react-node-postgres/k8s/app/namespace.yaml
+          sed -i "s/name: preprod/name: $NAMESPACE/g" r-dev-react-node-postgres/k8s/app/namespace.yaml
+          sed -i "s/name: release/name: $NAMESPACE/g" r-dev-react-node-postgres/k8s/app/namespace.yaml
+          
+          echo "Updated backend image to: ${BACKEND_IMAGE}"
+          echo "Updated frontend image to: ${FRONTEND_IMAGE}"
+      
+      - name: Apply Kubernetes manifests
+        run: |
+          export KUBECONFIG=./kubeconfig.yaml
+          NAMESPACE="${{ needs.determine-namespace.outputs.namespace }}"
+          
+          # Apply namespace first
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/namespace.yaml
+          
+          # Apply ConfigMap
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/configmap.yaml -n "$NAMESPACE"
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/nginx-configmap.yaml -n "$NAMESPACE"
+          
+          # Apply secrets (make sure secrets are configured in your cluster)
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/app-secrets.yaml -n "$NAMESPACE"
+          
+          # Apply PostgreSQL resources
+          kubectl apply -f r-dev-react-node-postgres/k8s/database/postgres-storage.yaml -n "$NAMESPACE"
+          kubectl apply -f r-dev-react-node-postgres/k8s/database/postgres-deployment.yaml -n "$NAMESPACE"
+          kubectl apply -f r-dev-react-node-postgres/k8s/database/postgres-service.yaml -n "$NAMESPACE"
+          
+          # Apply backend resources
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/backend-deployment.yaml -n "$NAMESPACE"
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/backend-service.yaml -n "$NAMESPACE"
+          
+          # Apply frontend resources
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/frontend-deployment.yaml -n "$NAMESPACE"
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/frontend-service.yaml -n "$NAMESPACE"
+          
+          # Apply Redis/Queue/Search resources
+          kubectl apply -f r-dev-react-node-postgres/k8s/redis-quereu-search/redis-storage.yaml -n "$NAMESPACE"
+          kubectl apply -f r-dev-react-node-postgres/k8s/redis-quereu-search/redis-deployment.yaml -n "$NAMESPACE"
+          kubectl apply -f r-dev-react-node-postgres/k8s/redis-quereu-search/redis-service.yaml -n "$NAMESPACE"
+          kubectl apply -f r-dev-react-node-postgres/k8s/redis-quereu-search/bullmq-worker-deployment.yaml -n "$NAMESPACE"
+          
+          # Apply ingress
+          kubectl apply -f r-dev-react-node-postgres/k8s/app/ingress.yaml -n "$NAMESPACE"
+      
+      - name: Wait for deployments to be ready
+        run: |
+          export KUBECONFIG=./kubeconfig.yaml
+          NAMESPACE="${{ needs.determine-namespace.outputs.namespace }}"
+          
+          kubectl wait --for=condition=available --timeout=300s deployment/backend-deployment -n "$NAMESPACE" || true
+          kubectl wait --for=condition=available --timeout=300s deployment/frontend-deployment -n "$NAMESPACE" || true
+          kubectl wait --for=condition=available --timeout=300s deployment/bullmq-worker-deployment -n "$NAMESPACE" || true
+      
+      - name: Show deployment status
+        run: |
+          export KUBECONFIG=./kubeconfig.yaml
+          NAMESPACE="${{ needs.determine-namespace.outputs.namespace }}"
+          
+          echo "Deployment Status:"
+          kubectl get deployments -n "$NAMESPACE"
+          kubectl get services -n "$NAMESPACE"
+          kubectl get pods -n "$NAMESPACE"

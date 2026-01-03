@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    env_file:
+      - ./backend/.env
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: sampledb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    restart: always
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.backend
+    env_file:
+      - ./backend/.env
+    volumes:
+      - ./backend:/app
+    command: sh -c "pnpm install && pnpm dev || npm run dev"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "6000:5000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:5000/api/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: always
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.frontend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    restart: always
+
+volumes:
+  postgres-data:
